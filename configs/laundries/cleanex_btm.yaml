@@ -1,0 +1,149 @@
+# CleanEx Laundry - BTM Layout, Bangalore
+# Budget-friendly laundry service (no delivery)
+
+laundry_id: "cleanex_btm"
+name: "CleanEx Laundry"
+phone: "+919123456789"
+whatsapp_phone: "+919123456789"
+address: "23, 1st Stage, BTM Layout, Bangalore 560076"
+city: "Bangalore"
+
+branding:
+  display_name: "CleanEx"
+  logo_url: null
+  tagline: "Quality washing at budget prices"
+
+operations:
+  working_days: [mon, tue, wed, thu, fri, sat, sun]  # Open all days
+  working_hours:
+    start: "07:00"
+    end: "22:00"
+  slot_duration_minutes: 120
+  default_ready_hours: 48  # Longer turnaround for budget service
+  accepts_walkins: true
+  accepts_phone_orders: true
+  accepts_whatsapp_orders: true
+  accepts_pickup_delivery: false  # No delivery - shop only
+  max_orders_per_day: 50
+  max_orders_per_slot: 10
+
+pricing:
+  currency: "INR"
+  minimum_order_amount: 50  # Lower minimum
+  delivery_fee: 0  # No delivery
+  express_surcharge_percent: 75  # Higher express charge
+  items:
+    shirt_wash_iron:
+      price: 20
+      unit: "piece"
+      description: "Shirt (Wash & Iron)"
+      service_types: ["wash_iron"]
+    shirt_iron:
+      price: 10
+      unit: "piece"
+      description: "Shirt (Iron only)"
+      service_types: ["iron_only"]
+    pant_wash_iron:
+      price: 25
+      unit: "piece"
+      description: "Pant (Wash & Iron)"
+      service_types: ["wash_iron"]
+    pant_iron:
+      price: 12
+      unit: "piece"
+      description: "Pant (Iron only)"
+      service_types: ["iron_only"]
+    tshirt:
+      price: 18
+      unit: "piece"
+      description: "T-Shirt"
+      service_types: ["wash_iron"]
+    saree:
+      price: 60
+      unit: "piece"
+      description: "Saree"
+      service_types: ["wash_iron"]
+    bedsheet_single:
+      price: 40
+      unit: "piece"
+      description: "Bedsheet (Single)"
+      service_types: ["wash_iron"]
+    bedsheet_double:
+      price: 60
+      unit: "piece"
+      description: "Bedsheet (Double)"
+      service_types: ["wash_iron"]
+    blanket:
+      price: 100
+      unit: "piece"
+      description: "Blanket"
+      service_types: ["wash_iron"]
+    # No dry cleaning - budget service
+    wash_per_kg:
+      price: 50
+      unit: "kg"
+      description: "Wash per KG"
+      service_types: ["wash_iron"]
+
+service_area:
+  type: "unlimited"  # Anyone can come to shop
+
+messaging:
+  language: "en"
+  auto_send_whatsapp: true
+  include_payment_link: true
+  templates:
+    order_pending: |
+      🧺 Order Request - #{order_id}
+
+      We received your request.
+      Amount: {amount}
+
+      Checking with shop... confirmation coming soon.
+
+      - CleanEx
+    order_confirmed: |
+      ✅ Confirmed - #{order_id}
+
+      Ready by: {ready_date}
+      Amount: {amount}
+
+      Visit our shop to collect.
+      📍 {address}
+
+      - CleanEx
+    order_rejected: |
+      Sorry, we can't take order #{order_id} now.
+      {rejection_reason}
+
+      Call: {phone}
+
+      - CleanEx
+    ready_notification: |
+      Ready for pickup!
+
+      Order #{order_id}
+      Amount: {amount}
+
+      Shop: {address}
+      Pay: {payment_link}
+
+      - CleanEx
+
+payments:
+  methods: ["cash", "upi"]  # No card
+  upi_id: "cleanex@paytm"
+  upi_merchant_name: "CleanEx"
+
+responsiveness:
+  owner_response_timeout_minutes: 20  # More relaxed
+  escalation_enabled: false  # No escalation - small shop
+  escalation_sms_after_minutes: 60
+
+limits:
+  max_items_per_order: 30
+  max_messages_per_day: 50
+  max_pending_orders: 30
+
+config_version: "1.0"
+is_active: true
