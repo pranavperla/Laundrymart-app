@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: #f8fafc;
+  --foreground: #0f172a;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: 'Inter', system-ui, sans-serif;
+}
+
+/* Mobile-first touch targets */
+button, a, input, select {
+  min-height: 44px;
+}
+
+/* Status badge colors */
+.status-received { @apply bg-blue-100 text-blue-700; }
+.status-washing { @apply bg-yellow-100 text-yellow-700; }
+.status-ironing { @apply bg-orange-100 text-orange-700; }
+.status-ready { @apply bg-green-100 text-green-700; }
+.status-delivered { @apply bg-gray-100 text-gray-600; }
+
+/* Payment status */
+.payment-pending { @apply bg-red-100 text-red-700; }
+.payment-paid { @apply bg-green-100 text-green-700; }
