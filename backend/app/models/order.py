@@ -16,12 +16,22 @@ from app.core.database import Base
 
 class OrderStatus(str, enum.Enum):
     """Order status enum."""
-    RECEIVED = "received"
+    PENDING_CONFIRMATION = "pending_confirmation"  # Awaiting owner approval
+    RECEIVED = "received"  # Owner confirmed, processing starts
     WASHING = "washing"
     IRONING = "ironing"
     READY = "ready"
     DELIVERED = "delivered"
     CANCELLED = "cancelled"
+    REJECTED = "rejected"  # Owner rejected the order
+
+
+class EntrySource(str, enum.Enum):
+    """How the order was created."""
+    WALK_IN = "walk_in"  # Customer at shop - owner present
+    PHONE_CALL = "phone_call"  # Phone order - owner present
+    WHATSAPP = "whatsapp"  # WhatsApp - needs owner confirmation
+    DASHBOARD = "dashboard"  # Owner created via dashboard
 
 
 class PaymentStatus(str, enum.Enum):
@@ -83,6 +93,20 @@ class Order(Base):
         Enum(ServiceType), default=ServiceType.WASH_IRON
     )
     pickup_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # Entry source and confirmation tracking
+    entry_source: Mapped[EntrySource] = mapped_column(
+        Enum(EntrySource), default=EntrySource.DASHBOARD
+    )
+    owner_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    owner_response_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    rejection_reason: Mapped[Optional[str]] = mapped_column(String(500))
+
+    # Location (for pickup/delivery orders)
+    customer_address: Mapped[Optional[str]] = mapped_column(Text)
+    customer_location_pin: Mapped[Optional[str]] = mapped_column(String(500))  # GPS coords or map link
+    location_validated: Mapped[bool] = mapped_column(Boolean, default=False)  # Owner approved location
 
     # Dates
     expected_ready_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

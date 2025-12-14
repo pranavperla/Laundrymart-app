@@ -5,7 +5,7 @@ from decimal import Decimal
 from uuid import UUID
 from pydantic import BaseModel, Field, field_validator
 
-from app.models.order import OrderStatus, PaymentStatus, ServiceType
+from app.models.order import OrderStatus, PaymentStatus, ServiceType, EntrySource
 from app.schemas.common import PaginationMeta
 
 
@@ -32,6 +32,11 @@ class OrderCreate(BaseModel):
     expected_ready_at: Optional[datetime] = None
     notes: Optional[str] = None
     send_whatsapp: bool = True
+    # Entry source determines workflow
+    entry_source: EntrySource = EntrySource.DASHBOARD
+    # Location for pickup/delivery
+    customer_address: Optional[str] = Field(None, max_length=500)
+    customer_location_pin: Optional[str] = Field(None, max_length=500)
 
     @field_validator("customer_phone")
     @classmethod
@@ -70,6 +75,19 @@ class BulkStatusUpdate(BaseModel):
     send_whatsapp: bool = True
 
 
+class OrderConfirmRequest(BaseModel):
+    """Request to confirm a pending order."""
+    expected_ready_at: Optional[datetime] = None
+    location_validated: bool = False  # Owner confirms location is acceptable
+    send_whatsapp: bool = True
+
+
+class OrderRejectRequest(BaseModel):
+    """Request to reject a pending order."""
+    reason: str = Field(..., min_length=1, max_length=500)
+    send_whatsapp: bool = True
+
+
 class CustomerBrief(BaseModel):
     """Brief customer info in order response."""
     id: UUID
@@ -101,6 +119,12 @@ class OrderResponse(BaseModel):
     notes: Optional[str]
     created_at: datetime
     updated_at: datetime
+    # New fields for human-in-the-loop workflow
+    entry_source: EntrySource
+    confirmed_at: Optional[datetime] = None
+    rejection_reason: Optional[str] = None
+    customer_address: Optional[str] = None
+    location_validated: bool = False
 
     class Config:
         from_attributes = True

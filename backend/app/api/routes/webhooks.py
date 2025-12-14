@@ -1,12 +1,16 @@
 """Webhook routes for external integrations."""
+import re
+from datetime import datetime, timedelta
 from fastapi import APIRouter, Request, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, and_
 
 from app.core.database import async_session_maker
 from app.models.customer import Customer
-from app.models.order import Order
+from app.models.order import Order, OrderStatus, OrderStatusLog
+from app.models.tenant import Tenant
 from app.models.whatsapp import WhatsAppMessage, MessageDirection, MessageStatus
+from app.services.whatsapp import WhatsAppService
 
 
 router = APIRouter()
@@ -48,25 +52,36 @@ async def whatsapp_webhook(request: Request):
 
 
 async def handle_incoming_message(db: AsyncSession, payload: dict):
-    """Handle incoming WhatsApp message from customer."""
+    """Handle incoming WhatsApp message from customer or owner."""
     try:
         message_payload = payload.get("payload", {})
-        sender = message_payload.get("source")  # Customer phone number
+        sender = message_payload.get("source")  # Phone number
         text = message_payload.get("payload", {}).get("text", "")
 
         if not sender:
             return
 
-        # Find customer by phone
         # Normalize phone number (add +91 if missing)
         if not sender.startswith("+"):
             sender = f"+{sender}"
         if not sender.startswith("+91"):
             sender = f"+91{sender[-10:]}"
 
-        # Check for auto-reply keywords
-        text_lower = text.strip().lower()
+        text_stripped = text.strip()
+        text_lower = text_stripped.lower()
 
+        # Check if this is from a tenant owner (for CONFIRM/REJECT commands)
+        tenant_result = await db.execute(
+            select(Tenant).where(Tenant.phone == sender)
+        )
+        tenant = tenant_result.scalar_one_or_none()
+
+        if tenant:
+            # This is from an owner - check for order commands
+            await handle_owner_command(db, tenant, text_stripped)
+            return
+
+        # Otherwise, it's from a customer
         if text_lower in ("status", "order", "my order"):
             await handle_status_inquiry(db, sender)
         elif text_lower in ("hi", "hello"):
@@ -78,6 +93,135 @@ async def handle_incoming_message(db: AsyncSession, payload: dict):
 
     except Exception as e:
         print(f"[WhatsApp] Error handling incoming message: {e}")
+
+
+async def handle_owner_command(db: AsyncSession, tenant: Tenant, text: str):
+    """
+    Handle owner commands via WhatsApp.
+    Supports: CONFIRM 0001, REJECT 0001, etc.
+    """
+    text_upper = text.upper()
+
+    # Parse command
+    confirm_match = re.match(r"CONFIRM\s+#?(\d+)", text_upper)
+    reject_match = re.match(r"REJECT\s+#?(\d+)", text_upper)
+
+    if confirm_match:
+        order_number = int(confirm_match.group(1))
+        await process_owner_confirm(db, tenant, order_number)
+    elif reject_match:
+        order_number = int(reject_match.group(1))
+        # Try to extract reason after order number
+        reason_match = re.search(r"REJECT\s+#?\d+\s*(.*)", text, re.IGNORECASE)
+        reason = reason_match.group(1).strip() if reason_match and reason_match.group(1) else "Capacity constraints"
+        await process_owner_reject(db, tenant, order_number, reason)
+    else:
+        print(f"[WhatsApp] Unknown owner command from {tenant.phone}: {text}")
+
+
+async def process_owner_confirm(db: AsyncSession, tenant: Tenant, order_number: int):
+    """Process owner confirmation via WhatsApp."""
+    # Find the order
+    order_result = await db.execute(
+        select(Order).where(
+            and_(
+                Order.tenant_id == tenant.id,
+                Order.order_number == order_number,
+            )
+        )
+    )
+    order = order_result.scalar_one_or_none()
+
+    if not order:
+        print(f"[WhatsApp] Owner confirm: Order #{order_number} not found for tenant {tenant.name}")
+        return
+
+    if order.status != OrderStatus.PENDING_CONFIRMATION:
+        print(f"[WhatsApp] Owner confirm: Order #{order_number} not pending (status: {order.status.value})")
+        return
+
+    # Confirm the order
+    old_status = order.status
+    order.status = OrderStatus.RECEIVED
+    order.confirmed_at = datetime.utcnow()
+
+    # Set expected ready time
+    default_hours = tenant.settings.get("default_ready_hours", 24)
+    order.expected_ready_at = datetime.utcnow() + timedelta(hours=default_hours)
+
+    # Create status log
+    status_log = OrderStatusLog(
+        order_id=order.id,
+        old_status=old_status,
+        new_status=OrderStatus.RECEIVED,
+        notes="Confirmed via WhatsApp",
+    )
+    db.add(status_log)
+
+    await db.commit()
+
+    # Send confirmation to customer
+    customer_result = await db.execute(
+        select(Customer).where(Customer.id == order.customer_id)
+    )
+    customer = customer_result.scalar_one()
+
+    whatsapp = WhatsAppService(db)
+    await whatsapp.send_order_confirmed(tenant, customer, order)
+
+    print(f"[WhatsApp] Order #{order_number} confirmed by owner via WhatsApp")
+
+
+async def process_owner_reject(db: AsyncSession, tenant: Tenant, order_number: int, reason: str):
+    """Process owner rejection via WhatsApp."""
+    # Find the order
+    order_result = await db.execute(
+        select(Order).where(
+            and_(
+                Order.tenant_id == tenant.id,
+                Order.order_number == order_number,
+            )
+        )
+    )
+    order = order_result.scalar_one_or_none()
+
+    if not order:
+        print(f"[WhatsApp] Owner reject: Order #{order_number} not found for tenant {tenant.name}")
+        return
+
+    if order.status != OrderStatus.PENDING_CONFIRMATION:
+        print(f"[WhatsApp] Owner reject: Order #{order_number} not pending (status: {order.status.value})")
+        return
+
+    # Reject the order
+    old_status = order.status
+    order.status = OrderStatus.REJECTED
+    order.rejection_reason = reason
+
+    # Create status log
+    status_log = OrderStatusLog(
+        order_id=order.id,
+        old_status=old_status,
+        new_status=OrderStatus.REJECTED,
+        notes=f"Rejected via WhatsApp: {reason}",
+    )
+    db.add(status_log)
+
+    # Revert customer stats
+    customer_result = await db.execute(
+        select(Customer).where(Customer.id == order.customer_id)
+    )
+    customer = customer_result.scalar_one()
+    customer.total_orders -= 1
+    customer.outstanding -= order.total_amount
+
+    await db.commit()
+
+    # Send rejection to customer
+    whatsapp = WhatsAppService(db)
+    await whatsapp.send_order_rejected(tenant, customer, order, reason)
+
+    print(f"[WhatsApp] Order #{order_number} rejected by owner via WhatsApp: {reason}")
 
 
 async def handle_status_inquiry(db: AsyncSession, phone: str):
@@ -105,13 +249,15 @@ async def handle_status_inquiry(db: AsyncSession, phone: str):
         print(f"[WhatsApp] No orders found for customer: {phone}")
         return
 
-    # TODO: Send status message via WhatsApp service
+    # Status text with honest pending state
     status_text = {
-        "received": "received and will be processed soon",
+        "pending_confirmation": "being reviewed - we'll confirm shortly",
+        "received": "confirmed and being processed",
         "washing": "currently being washed",
         "ironing": "being ironed",
         "ready": "ready for pickup",
         "delivered": "already delivered",
+        "rejected": "could not be accepted",
     }.get(order.status.value, order.status.value)
 
     message = f"Your order #{order.order_number:04d} is {status_text}. Amount: ₹{order.total_amount}"

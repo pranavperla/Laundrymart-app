@@ -32,6 +32,10 @@ class Tenant(Base):
             "default_ready_hours": 24,
             "auto_send_whatsapp": True,
             "currency": "INR",
+            # Owner responsiveness settings
+            "owner_response_timeout_minutes": 15,  # Time before sending "checking availability"
+            "escalation_enabled": True,
+            "escalation_sms_after_minutes": 30,  # Escalate via SMS if no response
         },
     )
 

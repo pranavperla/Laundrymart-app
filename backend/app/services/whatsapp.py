@@ -13,19 +13,70 @@ from app.models.whatsapp import WhatsAppMessage, MessageDirection, MessageStatus
 
 # Default message templates
 DEFAULT_TEMPLATES = {
-    "order_confirmation": """🧺 Order Received - #{order_id}
+    # SOFT CONFIRMATION - sent immediately on WhatsApp order
+    # Does NOT confirm processing - only acknowledges receipt
+    "order_pending": """🧺 Request Received - #{order_id}
+
+Items: {item_list}
+Estimated: ₹{amount}
+
+⏳ We're checking availability and will confirm shortly.
+
+You'll receive a confirmation message once we accept your order.
+
+- {laundry_name}""",
+
+    # CONFIRMED - sent only after owner explicitly approves
+    "order_confirmed": """✅ Order Confirmed - #{order_id}
 
 Items: {item_list}
 Amount: ₹{amount}
-Ready by: {ready_date}
+Expected ready: {ready_date}
+
+We've started processing your order.
 
 Track status anytime - reply STATUS
 
 - {laundry_name}""",
 
+    # OWNER NOTIFICATION - sent to owner for approval
+    "owner_new_order": """🔔 New Order Request - #{order_id}
+
+Customer: {customer_name}
+Phone: {customer_phone}
+Items: {item_list}
+Amount: ₹{amount}
+{location_info}
+
+Reply:
+✅ CONFIRM {order_id}
+❌ REJECT {order_id}
+📅 RESCHEDULE {order_id}""",
+
+    # CHECKING AVAILABILITY - sent if owner doesn't respond in time
+    "checking_availability": """⏳ Checking availability...
+
+We're confirming your request for order #{order_id}.
+
+Our team will get back to you shortly. Thank you for your patience.
+
+- {laundry_name}""",
+
+    # REJECTION - sent if owner rejects
+    "order_rejected": """❌ Unable to Accept Order
+
+We're sorry, we cannot accept order #{order_id} at this time.
+
+{rejection_reason}
+
+Please contact us to discuss alternatives.
+📞 {phone}
+
+- {laundry_name}""",
+
     "status_update": """📦 Order #{order_id} Update
 
-Status: {status} ✓
+Status: {status}
 
 {status_message}
 
@@ -60,14 +111,27 @@ Please collect soon.
 📞 {phone}
 
 - {laundry_name}""",
+
+    # LOCATION REQUEST - ask customer for address
+    "location_request": """📍 Pickup/Delivery Address
+
+Please share your address for order #{order_id}.
+
+You can:
+• Type your full address
+• Share your location pin
+
+- {laundry_name}""",
 }
 
 STATUS_MESSAGES = {
-    "received": "We've received your clothes and will start processing soon.",
+    "pending_confirmation": "Your request is being reviewed. We'll confirm shortly.",
+    "received": "Your order is confirmed and processing has started.",
     "washing": "Your clothes are currently being washed.",
-    "ironing": "Your clothes are being ironed to perfection.",
+    "ironing": "Your clothes are being ironed.",
     "ready": "Your order is ready for pickup!",
     "delivered": "Your order has been delivered. Thank you!",
+    "rejected": "We were unable to accept this order.",
 }
 
 
@@ -149,19 +213,117 @@ class WhatsAppService:
         await self.db.commit()
         return message
 
-    async def send_order_confirmation(
+    async def send_order_pending(
         self,
         tenant: Tenant,
         customer: Customer,
         order: Order,
     ) -> WhatsAppMessage:
-        """Send order confirmation message."""
+        """Send soft confirmation - order received, awaiting owner approval."""
         return await self.send_message(
             tenant=tenant,
             customer=customer,
             order=order,
-            template_name="order_confirmation",
+            template_name="order_pending",
         )
+
+    async def send_order_confirmed(
+        self,
+        tenant: Tenant,
+        customer: Customer,
+        order: Order,
+    ) -> WhatsAppMessage:
+        """Send hard confirmation - owner has approved the order."""
+        return await self.send_message(
+            tenant=tenant,
+            customer=customer,
+            order=order,
+            template_name="order_confirmed",
+        )
+
+    async def send_order_rejected(
+        self,
+        tenant: Tenant,
+        customer: Customer,
+        order: Order,
+        rejection_reason: str = "",
+    ) -> WhatsAppMessage:
+        """Send rejection message - owner has rejected the order."""
+        return await self.send_message(
+            tenant=tenant,
+            customer=customer,
+            order=order,
+            template_name="order_rejected",
+            custom_params={"rejection_reason": rejection_reason or "Capacity constraints"},
+        )
+
+    async def send_checking_availability(
+        self,
+        tenant: Tenant,
+        customer: Customer,
+        order: Order,
+    ) -> WhatsAppMessage:
+        """Send 'checking availability' message when owner hasn't responded."""
+        return await self.send_message(
+            tenant=tenant,
+            customer=customer,
+            order=order,
+            template_name="checking_availability",
+        )
+
+    async def notify_owner_new_order(
+        self,
+        tenant: Tenant,
+        customer: Customer,
+        order: Order,
+    ) -> WhatsAppMessage:
+        """Notify owner of new order requiring approval."""
+        location_info = ""
+        if order.pickup_delivery:
+            if order.customer_address:
+                location_info = f"📍 Address: {order.customer_address}"
+            elif order.customer_location_pin:
+                location_info = f"📍 Location: {order.customer_location_pin}"
+            else:
+                location_info = "📍 Location: Not provided yet"
+
+        # Send to owner's WhatsApp
+        from app.models.whatsapp import WhatsAppMessage as WM
+        message = WM(
+            tenant_id=tenant.id,
+            customer_id=customer.id,
+            order_id=order.id,
+            direction=MessageDirection.OUTBOUND,
+            template_name="owner_new_order",
+            content=DEFAULT_TEMPLATES["owner_new_order"].format(
+                order_id=f"{order.order_number:04d}",
+                customer_name=customer.name or "Customer",
+                customer_phone=customer.phone,
+                item_list=self._format_items(order.items),
+                amount=f"{order.total_amount:.0f}",
+                location_info=location_info,
+            ),
+            from_phone=tenant.whatsapp_phone or tenant.phone,
+            to_phone=tenant.phone,  # Send to owner
+            status=MessageStatus.PENDING,
+        )
+        self.db.add(message)
+
+        try:
+            provider_id = await self._send_via_provider(
+                to_phone=tenant.phone,
+                message=message.content,
+                tenant=tenant,
+            )
+            message.provider_message_id = provider_id
+            message.status = MessageStatus.SENT
+            message.sent_at = datetime.utcnow()
+        except Exception as e:
+            message.status = MessageStatus.FAILED
+            message.error_message = str(e)
+
+        await self.db.commit()
+        return message
 
     async def send_status_update(
         self,

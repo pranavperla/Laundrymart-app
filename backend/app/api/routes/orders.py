@@ -12,7 +12,7 @@ from app.api.deps import get_current_user, get_current_tenant
 from app.models.user import User
 from app.models.tenant import Tenant
 from app.models.customer import Customer
-from app.models.order import Order, OrderStatus, PaymentStatus, OrderStatusLog
+from app.models.order import Order, OrderStatus, PaymentStatus, OrderStatusLog, EntrySource
 from app.schemas.order import (
     OrderCreate,
     OrderUpdate,
@@ -25,7 +25,10 @@ from app.schemas.order import (
     BulkUpdateResult,
     CustomerBrief,
     OrderItem,
+    OrderConfirmRequest,
+    OrderRejectRequest,
 )
+from app.services.whatsapp import WhatsAppService
 from app.schemas.common import PaginationMeta
 
 
@@ -174,6 +177,11 @@ async def list_orders(
             notes=order.notes,
             created_at=order.created_at,
             updated_at=order.updated_at,
+            entry_source=order.entry_source,
+            confirmed_at=order.confirmed_at,
+            rejection_reason=order.rejection_reason,
+            customer_address=order.customer_address,
+            location_validated=order.location_validated,
         ))
 
     return OrderListResponse(
@@ -249,6 +257,19 @@ async def create_order(
         default_hours = tenant.settings.get("default_ready_hours", 24)
         expected_ready_at = datetime.utcnow() + timedelta(hours=default_hours)
 
+    # Determine initial status based on entry source
+    # Walk-in and phone orders: owner is present, go straight to RECEIVED
+    # WhatsApp orders: need owner confirmation, start as PENDING_CONFIRMATION
+    # Dashboard orders: owner is creating, go to RECEIVED
+    requires_confirmation = request.entry_source == EntrySource.WHATSAPP
+    initial_status = OrderStatus.PENDING_CONFIRMATION if requires_confirmation else OrderStatus.RECEIVED
+
+    # Calculate response deadline for pending orders
+    owner_response_deadline = None
+    if requires_confirmation:
+        timeout_minutes = tenant.settings.get("owner_response_timeout_minutes", 15)
+        owner_response_deadline = datetime.utcnow() + timedelta(minutes=timeout_minutes)
+
     # Create order
     order = Order(
         tenant_id=tenant.id,
@@ -258,19 +279,26 @@ async def create_order(
         subtotal=subtotal,
         discount=Decimal(0),
         total_amount=subtotal,
+        status=initial_status,
         service_type=request.service_type,
         pickup_delivery=request.pickup_delivery,
-        expected_ready_at=expected_ready_at,
+        expected_ready_at=expected_ready_at if not requires_confirmation else None,  # Set after confirmation
         notes=request.notes,
         created_by=user.id,
+        entry_source=request.entry_source,
+        customer_address=request.customer_address,
+        customer_location_pin=request.customer_location_pin,
+        owner_response_deadline=owner_response_deadline,
+        confirmed_at=datetime.utcnow() if not requires_confirmation else None,
     )
     db.add(order)
 
     # Create initial status log
     status_log = OrderStatusLog(
         order_id=order.id,
-        new_status=OrderStatus.RECEIVED,
+        new_status=initial_status,
         changed_by=user.id,
+        notes="Order created" + (" - awaiting owner confirmation" if requires_confirmation else ""),
     )
     db.add(status_log)
 
@@ -283,7 +311,19 @@ async def create_order(
     await db.refresh(order)
     await db.refresh(customer)
 
-    # TODO: Send WhatsApp confirmation if request.send_whatsapp
+    # Send WhatsApp messages based on workflow
+    if request.send_whatsapp and tenant.settings.get("auto_send_whatsapp", True):
+        whatsapp = WhatsAppService(db)
+        if requires_confirmation:
+            # Send soft confirmation to customer
+            await whatsapp.send_order_pending(tenant, customer, order)
+            # Notify owner for approval
+            await whatsapp.notify_owner_new_order(tenant, customer, order)
+            order.owner_notified_at = datetime.utcnow()
+            await db.commit()
+        else:
+            # Send immediate confirmation for walk-in/phone/dashboard orders
+            await whatsapp.send_order_confirmed(tenant, customer, order)
 
     return OrderResponse(
         id=order.id,
@@ -309,6 +349,11 @@ async def create_order(
         notes=order.notes,
         created_at=order.created_at,
         updated_at=order.updated_at,
+        entry_source=order.entry_source,
+        confirmed_at=order.confirmed_at,
+        rejection_reason=order.rejection_reason,
+        customer_address=order.customer_address,
+        location_validated=order.location_validated,
     )
 
 
@@ -366,6 +411,11 @@ async def get_order(
         notes=order.notes,
         created_at=order.created_at,
         updated_at=order.updated_at,
+        entry_source=order.entry_source,
+        confirmed_at=order.confirmed_at,
+        rejection_reason=order.rejection_reason,
+        customer_address=order.customer_address,
+        location_validated=order.location_validated,
     )
 
 
@@ -488,3 +538,181 @@ async def bulk_update_status(
         failed=failed,
         results=results,
     )
+
+
+@router.post("/{order_id}/confirm")
+async def confirm_order(
+    order_id: UUID,
+    request: OrderConfirmRequest,
+    user: User = Depends(get_current_user),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Owner confirms a pending order.
+    Transitions from PENDING_CONFIRMATION to RECEIVED.
+    Sends confirmation WhatsApp to customer.
+    """
+    result = await db.execute(
+        select(Order).where(
+            and_(
+                Order.id == order_id,
+                Order.tenant_id == tenant.id,
+            )
+        )
+    )
+    order = result.scalar_one_or_none()
+
+    if not order:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    if order.status != OrderStatus.PENDING_CONFIRMATION:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Order is not pending confirmation (current status: {order.status.value})",
+        )
+
+    # Update order
+    old_status = order.status
+    order.status = OrderStatus.RECEIVED
+    order.confirmed_at = datetime.utcnow()
+    order.location_validated = request.location_validated
+
+    # Set expected ready time
+    if request.expected_ready_at:
+        order.expected_ready_at = request.expected_ready_at
+    else:
+        default_hours = tenant.settings.get("default_ready_hours", 24)
+        order.expected_ready_at = datetime.utcnow() + timedelta(hours=default_hours)
+
+    # Create status log
+    status_log = OrderStatusLog(
+        order_id=order.id,
+        old_status=old_status,
+        new_status=OrderStatus.RECEIVED,
+        changed_by=user.id,
+        notes="Order confirmed by owner",
+    )
+    db.add(status_log)
+
+    await db.commit()
+
+    # Send confirmation WhatsApp to customer
+    whatsapp_sent = False
+    if request.send_whatsapp:
+        customer_result = await db.execute(
+            select(Customer).where(Customer.id == order.customer_id)
+        )
+        customer = customer_result.scalar_one()
+
+        whatsapp = WhatsAppService(db)
+        await whatsapp.send_order_confirmed(tenant, customer, order)
+        whatsapp_sent = True
+
+    return {
+        "id": order.id,
+        "status": order.status.value,
+        "previous_status": old_status.value,
+        "confirmed_at": order.confirmed_at,
+        "expected_ready_at": order.expected_ready_at,
+        "whatsapp_sent": whatsapp_sent,
+    }
+
+
+@router.post("/{order_id}/reject")
+async def reject_order(
+    order_id: UUID,
+    request: OrderRejectRequest,
+    user: User = Depends(get_current_user),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Owner rejects a pending order.
+    Transitions from PENDING_CONFIRMATION to REJECTED.
+    Sends rejection WhatsApp to customer.
+    """
+    result = await db.execute(
+        select(Order).where(
+            and_(
+                Order.id == order_id,
+                Order.tenant_id == tenant.id,
+            )
+        )
+    )
+    order = result.scalar_one_or_none()
+
+    if not order:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    if order.status != OrderStatus.PENDING_CONFIRMATION:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Order is not pending confirmation (current status: {order.status.value})",
+        )
+
+    # Update order
+    old_status = order.status
+    order.status = OrderStatus.REJECTED
+    order.rejection_reason = request.reason
+
+    # Create status log
+    status_log = OrderStatusLog(
+        order_id=order.id,
+        old_status=old_status,
+        new_status=OrderStatus.REJECTED,
+        changed_by=user.id,
+        notes=f"Order rejected: {request.reason}",
+    )
+    db.add(status_log)
+
+    # Revert customer stats (order was never actually accepted)
+    customer_result = await db.execute(
+        select(Customer).where(Customer.id == order.customer_id)
+    )
+    customer = customer_result.scalar_one()
+    customer.total_orders -= 1
+    customer.outstanding -= order.total_amount
+
+    await db.commit()
+
+    # Send rejection WhatsApp to customer
+    whatsapp_sent = False
+    if request.send_whatsapp:
+        whatsapp = WhatsAppService(db)
+        await whatsapp.send_order_rejected(tenant, customer, order, request.reason)
+        whatsapp_sent = True
+
+    return {
+        "id": order.id,
+        "status": order.status.value,
+        "previous_status": old_status.value,
+        "rejection_reason": order.rejection_reason,
+        "whatsapp_sent": whatsapp_sent,
+    }
+
+
+@router.get("/pending/count")
+async def get_pending_count(
+    user: User = Depends(get_current_user),
+    tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get count of orders pending owner confirmation."""
+    result = await db.execute(
+        select(func.count(Order.id)).where(
+            and_(
+                Order.tenant_id == tenant.id,
+                Order.status == OrderStatus.PENDING_CONFIRMATION,
+            )
+        )
+    )
+    count = result.scalar()
+
+    return {"pending_confirmation_count": count}
