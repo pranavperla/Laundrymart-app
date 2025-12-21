@@ -54,6 +54,16 @@ export const updateOrderStatus = (id: string, status: string, sendWhatsapp = tru
 export const bulkUpdateStatus = (orderIds: string[], status: string, sendWhatsapp = true) =>
   api.post('/orders/bulk/status', { order_ids: orderIds, status, send_whatsapp: sendWhatsapp });
 
+// Order confirmation (human-in-the-loop)
+export const confirmOrder = (orderId: string) =>
+  api.post(`/orders/${orderId}/confirm`);
+
+export const rejectOrder = (orderId: string, reason: string) =>
+  api.post(`/orders/${orderId}/reject`, { reason });
+
+export const getPendingConfirmations = () =>
+  api.get('/orders', { params: { status: 'pending_confirmation' } });
+
 // Customers
 export const getCustomers = (params?: Record<string, any>) =>
   api.get('/customers', { params });
@@ -77,6 +87,38 @@ export const getPendingPayments = () =>
 // Dashboard
 export const getDashboardSummary = (period = 'today') =>
   api.get('/dashboard/summary', { params: { period } });
+
+// Analytics
+export const getAnalyticsTrends = (days = 7) =>
+  api.get('/dashboard/trends', { params: { days } });
+
+export const getAnalyticsOverview = () =>
+  api.get('/admin/analytics/overview');
+
+// Admin
+export const getLaundries = (params?: Record<string, any>) =>
+  api.get('/admin/laundries', { params });
+
+export const getLaundry = (id: string) =>
+  api.get(`/admin/laundries/${id}`);
+
+export const createLaundry = (data: any) =>
+  api.post('/admin/laundries', data);
+
+export const updateLaundry = (id: string, data: any) =>
+  api.patch(`/admin/laundries/${id}`, data);
+
+export const reloadConfig = (laundryId: string) =>
+  api.post(`/admin/config/reload/${laundryId}`);
+
+export const reloadAllConfigs = () =>
+  api.post('/admin/config/reload-all');
+
+export const listConfigs = () =>
+  api.get('/admin/config/list');
+
+export const getSystemHealth = () =>
+  api.get('/admin/health');
 
 // Settings
 export const getSettings = () =>

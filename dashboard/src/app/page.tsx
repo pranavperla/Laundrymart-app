@@ -12,18 +12,20 @@ import {
   Users,
   Settings,
   LogOut,
+  AlertCircle,
 } from 'lucide-react';
 import { useAuthStore, useOrdersStore } from '@/lib/store';
 import { getOrders, getDashboardSummary, bulkUpdateStatus } from '@/lib/api';
 import OrderCard from '@/components/OrderCard';
 
 const STATUS_FILTERS = [
-  { value: null, label: 'All' },
-  { value: 'received', label: 'Received' },
-  { value: 'washing', label: 'Washing' },
-  { value: 'ironing', label: 'Ironing' },
-  { value: 'ready', label: 'Ready' },
-  { value: 'delivered', label: 'Done' },
+  { value: null, label: 'All', highlight: false },
+  { value: 'pending_confirmation', label: 'Pending', highlight: true },
+  { value: 'received', label: 'Received', highlight: false },
+  { value: 'washing', label: 'Washing', highlight: false },
+  { value: 'ironing', label: 'Ironing', highlight: false },
+  { value: 'ready', label: 'Ready', highlight: false },
+  { value: 'delivered', label: 'Done', highlight: false },
 ];
 
 const QUICK_ACTIONS = [
@@ -42,6 +44,7 @@ export default function DashboardPage() {
   const [summary, setSummary] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [showFilters, setShowFilters] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -54,7 +57,7 @@ export default function DashboardPage() {
   const loadData = async () => {
     try {
       setLoading(true);
-      const [ordersRes, summaryRes] = await Promise.all([
+      const [ordersRes, summaryRes, pendingRes] = await Promise.all([
         getOrders({
           status: filters.status,
           payment: filters.payment,
@@ -62,9 +65,11 @@ export default function DashboardPage() {
           search: filters.search || undefined,
         }),
         getDashboardSummary(filters.date),
+        getOrders({ status: 'pending_confirmation' }),
       ]);
       setOrders(ordersRes.data.data);
       setSummary(summaryRes.data);
+      setPendingCount(pendingRes.data.data?.length || 0);
     } catch (error) {
       console.error('Failed to load data:', error);
     } finally {
@@ -136,18 +141,52 @@ export default function DashboardPage() {
               <button
                 key={filter.label}
                 onClick={() => setFilter('status', filter.value)}
-                className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap transition-colors ${
+                className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap transition-colors flex items-center gap-1 ${
                   filters.status === filter.value
-                    ? 'bg-primary-500 text-white'
-                    : 'bg-gray-100 text-gray-700'
+                    ? filter.highlight
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-primary-500 text-white'
+                    : filter.highlight && pendingCount > 0
+                      ? 'bg-amber-100 text-amber-700 border border-amber-300'
+                      : 'bg-gray-100 text-gray-700'
                 }`}
               >
+                {filter.highlight && pendingCount > 0 && (
+                  <AlertCircle className="w-3 h-3" />
+                )}
                 {filter.label}
+                {filter.highlight && pendingCount > 0 && (
+                  <span className="bg-amber-600 text-white text-xs px-1.5 py-0.5 rounded-full ml-1">
+                    {pendingCount}
+                  </span>
+                )}
               </button>
             ))}
           </div>
         </div>
       </header>
+
+      {/* Pending Confirmation Alert */}
+      {pendingCount > 0 && (
+        <div
+          className="mx-4 mt-4 bg-amber-50 border border-amber-200 rounded-xl p-4 cursor-pointer"
+          onClick={() => setFilter('status', 'pending_confirmation')}
+        >
+          <div className="flex items-center gap-3">
+            <div className="bg-amber-100 p-2 rounded-full">
+              <AlertCircle className="w-6 h-6 text-amber-600" />
+            </div>
+            <div className="flex-1">
+              <p className="font-medium text-amber-900">
+                {pendingCount} order{pendingCount > 1 ? 's' : ''} awaiting confirmation
+              </p>
+              <p className="text-sm text-amber-700">
+                Tap to review and confirm WhatsApp orders
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Summary Cards */}
       {summary && (
@@ -212,6 +251,7 @@ export default function DashboardPage() {
                 store.toggleOrderSelection(order.id);
               }}
               onClick={() => router.push(`/orders/${order.id}`)}
+              onStatusChange={loadData}
             />
           ))
         )}

@@ -6,6 +6,7 @@ Checks for pending orders where owner hasn't responded within the deadline.
 - Escalates owner notification (WhatsApp -> SMS if configured)
 """
 import asyncio
+import logging
 from datetime import datetime, timedelta
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,9 @@ from app.models.order import Order, OrderStatus
 from app.models.tenant import Tenant
 from app.models.customer import Customer
 from app.services.whatsapp import WhatsAppService
+from app.services.sms import get_sms_service
+
+logger = logging.getLogger(__name__)
 
 
 async def check_unresponded_orders():
@@ -37,8 +41,13 @@ async def check_unresponded_orders():
         )
         overdue_orders = result.scalars().all()
 
+        logger.info(f"Found {len(overdue_orders)} overdue orders")
+
         for order in overdue_orders:
-            await handle_overdue_order(db, order)
+            try:
+                await handle_overdue_order(db, order)
+            except Exception as e:
+                logger.error(f"Error handling order #{order.order_number}: {e}")
 
 
 async def handle_overdue_order(db: AsyncSession, order: Order):
@@ -54,8 +63,7 @@ async def handle_overdue_order(db: AsyncSession, order: Order):
     )
     customer = customer_result.scalar_one()
 
-    # Check if we've already sent the "checking availability" message
-    # by checking if deadline was extended
+    # Check timing thresholds
     original_timeout = tenant.settings.get("owner_response_timeout_minutes", 15)
     escalation_timeout = tenant.settings.get("escalation_sms_after_minutes", 30)
 
@@ -72,24 +80,37 @@ async def handle_overdue_order(db: AsyncSession, order: Order):
             minutes=(escalation_timeout - original_timeout)
         )
 
-        # Send another notification to owner
+        # Send another WhatsApp notification to owner
         await whatsapp.notify_owner_new_order(tenant, customer, order)
         order.owner_notified_at = datetime.utcnow()
 
-        print(f"[Timeout] Order #{order.order_number}: Sent 'checking availability' to customer")
+        logger.info(
+            f"Order #{order.order_number}: Sent 'checking availability' to customer, "
+            f"re-notified owner via WhatsApp"
+        )
 
     else:
-        # Second timeout: escalate (SMS if configured)
+        # Second timeout: escalate via SMS
         if tenant.settings.get("escalation_enabled", True):
-            # TODO: Implement SMS escalation via provider
-            # For now, just log
-            print(
-                f"[Timeout] Order #{order.order_number}: "
-                f"ESCALATION - Owner {tenant.phone} not responding. "
-                f"Would send SMS."
+            sms_service = get_sms_service()
+
+            success, result = await sms_service.send_escalation_alert(
+                owner_phone=tenant.phone,
+                order_number=order.order_number,
+                customer_name=customer.name or "Customer",
+                amount=float(order.total_amount),
             )
 
-        # Could auto-reject after further delay, but safer to just keep notifying
+            if success:
+                logger.info(
+                    f"Order #{order.order_number}: SMS escalation sent to {tenant.phone}"
+                )
+            else:
+                logger.error(
+                    f"Order #{order.order_number}: SMS escalation failed: {result}"
+                )
+
+        # Extend deadline again (keep trying)
         order.owner_response_deadline = datetime.utcnow() + timedelta(minutes=15)
 
     await db.commit()
@@ -100,14 +121,14 @@ def run_check_unresponded_orders():
     asyncio.run(check_unresponded_orders())
 
 
-# Celery task definition (if using Celery)
+# Celery task definition
 try:
-    from celery import shared_task
+    from app.core.celery_app import celery_app
 
-    @shared_task(name="check_unresponded_orders")
-    def celery_check_unresponded_orders():
+    @celery_app.task(name="app.tasks.order_timeout.check_unresponded_orders_task")
+    def check_unresponded_orders_task():
         """Celery task to check unresponded orders."""
         run_check_unresponded_orders()
 except ImportError:
-    # Celery not installed, skip task registration
+    # Celery not available
     pass
